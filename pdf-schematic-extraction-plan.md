@@ -8,9 +8,50 @@ An open source library that extracts structured data from schematic PDFs for
 circuit analysis and firmware planning, with a shared, collaboratively grown
 dataset of extraction outputs.
 
-## Status (updated 2026-09-07)
+## Status (updated 2026-09-08)
 
 **Done**
+
+- Part taxonomy and per-type schemas (2026-09-08, schema 2.0).
+
+  **Twelve part types replace six.** `sensor`, `power`, `mcu`, `memory`,
+  `interface`, `display`, `logic`, `discrete`, `connector`,
+  `electromechanical`, `clock`, `passive`. `mux` folded into `interface` (its
+  contract was already almost identical) and `passive` narrowed to what the
+  word means. The old six had `passive` absorbing a toggle switch, a USB-C
+  receptacle and a MOSFET, and then requiring each to declare a supply rail:
+  **three of the seven validation failures were that rule alone**, reporting
+  a schema defect as a data defect. `component.subtype` carries the precise
+  function ("SPI NOR flash", "rotary encoder") that an enum cannot.
+
+  **Three levels, not two.** Required / expected / optional. An *expected*
+  section is satisfied either by content or by an explicit `not_in_datasheet`
+  entry with a reason, so a fixed-output LDO with no feedback network and an
+  extraction that lost one no longer look alike. Same principle as truncation
+  reporting and skipped passes: the absence is recorded, not silent.
+
+  **One taxonomy, three readers.** `part_types.py` is the only place the
+  contracts are written; chunk selection, prompt assembly and validation all
+  read it, and `pcb_tool_pdf_extract part-types` prints it. The schema doc is
+  now a core plus `schema/types/<type>.md` fragments, and a prompt carries
+  only its own type's: 7.8K core + one fragment (**9.8-15.3K**) against
+  14.2K of everything-for-everyone before, and 40.4K when no category is
+  known yet - which is the case the identify pre-pass exists to remove.
+
+  **Selection is type-aware too.** Each type names the sections it is built
+  from, and those are raised to tier 1 for that part: a connector's mechanical
+  drawing is tier 3 for an IC and is the datasheet's whole content for a
+  connector. New heading rules for `command set`, `truth table`, `contact
+  ratings`, `optical characteristics`, `boot configuration` and `mechanical
+  specifications`; measured on the corpus they newly label W25Q16JV's and
+  ST7567's command tables, ERC12864-6's optical data and STM32L072CZ's and
+  RP2350's boot configuration. `command set` is deliberately tier 3 by
+  default - on RP2040/RP2350 it matches the Arm instruction set, which belongs
+  to the core rather than the part - and promoted to tier 1 only for `memory`
+  and `display`.
+
+  Chunk files predate the new rules, so **step 2 must be re-run** before the
+  new hints have any effect on a real extraction.
 
 - Register-page heading rule and per-section extraction passes (2026-09-07).
 

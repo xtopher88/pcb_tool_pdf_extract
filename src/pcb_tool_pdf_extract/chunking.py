@@ -101,6 +101,26 @@ HEADING_RULES: tuple[HeadingRule, ...] = (
         r"timing\s+(characteristics|requirements|specifications?|parameters|diagrams?)",
         r"switching\s+characteristics",
     ),
+    # Opcode-driven parts - flash, EEPROM, display controllers - document
+    # their contract as a command table, not a register map. Kept ahead of
+    # "interface" (which used to own these wordings) so a memory or display
+    # part's command table is selectable on its own: it is what a driver is
+    # written against, and those part types promote it to tier 1.
+    #
+    # Tier 3 by default, deliberately. On the two datasheets in the corpus
+    # large enough for tiers to bite - RP2040 and RP2350 - this rule matches
+    # the Arm instruction set, 25 chunks of documentation that belongs to the
+    # core, not to the part. Promoting it for a MOSFET-sized flash datasheet
+    # costs nothing because that datasheet is sent whole regardless.
+    _rule(
+        "command set", 3,
+        r"instructions?\s+(set|table|descriptions?|list|summary|flow|format)",
+        r"command\s+(set|table|descriptions?|list|summary)",
+        r"(operation|op)\s?codes?\s+(table|summary|list)",
+        # Bare, as a whole heading: ST writes "6 Instructions", Winbond writes
+        # "Commands". Anchored to the line end so a sentence cannot match.
+        r"\b(instructions?|commands?)\s*$",
+    ),
     _rule(
         "interface", 2,
         r"(i2c|i²c|iic)\b[^\n]{0,24}(interface|bus|protocol)",
@@ -108,8 +128,38 @@ HEADING_RULES: tuple[HeadingRule, ...] = (
         r"\buart\b[^\n]{0,24}(interface|protocol)",
         r"serial\s+(interface|communication|protocol)",
         r"communication\s+(interface|protocol)",
-        r"instruction\s+set",
-        r"command\s+(set|table|descriptions?)",
+    ),
+    # A fixed-function logic part's whole contract is its function table.
+    _rule(
+        "truth table", 2,
+        r"(truth|function)\s+table",
+        r"logic\s+(diagram|function|table)",
+    ),
+    # Switches, relays and encoders: the ratings that decide what may be
+    # switched, and how the part behaves while it moves.
+    _rule(
+        "contact ratings", 2,
+        r"contact\s+(ratings?|data|specifications?|arrangements?|resistance)",
+        r"coil\s+(data|ratings?|specifications?|characteristics)",
+        r"switching\s+capacity",
+        r"actuation\s+(characteristics|force|data)",
+    ),
+    _rule(
+        "optical characteristics", 2,
+        r"optical\s+(characteristics|specifications?|data)",
+        r"display\s+(characteristics|specifications?)",
+        r"backlight(\s+(characteristics|specifications?|driving))?",
+        r"viewing\s+angle",
+    ),
+    # Which pins are sampled at reset, and what they select. For an MCU this
+    # is the pinout's other half - a strapping pin reused as a signal is where
+    # schematics go wrong, and the fact lives nowhere else.
+    _rule(
+        "boot configuration", 2,
+        r"boot\s+(modes?|configurations?|selections?|pins?|options?)",
+        r"bootloader",
+        r"strapping\s+pins?",
+        r"reset\s+and\s+boot",
     ),
     _rule(
         "functional description", 2,
@@ -155,6 +205,20 @@ HEADING_RULES: tuple[HeadingRule, ...] = (
         r"(ordering|order)\s+information",
         r"tape\s+and\s+reel",
         r"revision\s+history",
+    ),
+    # Deliberately after "package information", which already owns the
+    # package-drawing wordings. This catches what is left for parts whose
+    # mechanics *are* the specification - a connector's mating force, a
+    # switch's travel - and stays tier 3 for everyone else, where it belongs.
+    _rule(
+        "mechanical specifications", 3,
+        r"(mechanical|physical)\s+(specifications?|characteristics|requirements?)",
+        r"physical\s+dimensions",
+        r"panel\s+cutout",
+        r"mating\s+(and\s+un-?mating|force|cycles|dimensions)",
+        r"(insertion|withdrawal|extraction)\s+force",
+        r"mounting\s+(dimensions|recommendations?|instructions?)",
+        r"\bdurability\b",
     ),
 )
 
@@ -260,8 +324,16 @@ def detect_heading_hint(page_text: str) -> str:
     return GENERAL
 
 
-def heading_tier(name: str) -> int:
-    """Selection tier for a canonical heading name; unknown names sort last."""
+def heading_tier(name: str, promoted: frozenset[str] = frozenset()) -> int:
+    """Selection tier for a canonical heading name; unknown names sort last.
+
+    `promoted` raises a section to tier 1 for one part type. The tiers here are
+    written for ICs, and for an IC they are right: a package drawing is the
+    last thing worth sending. For a connector or a switch that drawing is the
+    substance of the datasheet, and dropping it first is exactly backwards.
+    """
+    if name in promoted:
+        return 1
     return HEADING_TIERS.get(name, 3)
 
 

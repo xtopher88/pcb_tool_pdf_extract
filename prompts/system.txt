@@ -8,3 +8,9 @@ Rules:
 - Output YAML only.
 - Match names exactly as written in the datasheet when possible.
 - Keep notes concise and engineering-focused.
+- Choose the part category from the taxonomy you are given, using its rules
+  rather than the nearest-sounding word. The category decides which contract
+  the profile is held to; put the precise function in component.subtype.
+- A section the schema expects but the datasheet does not have goes under
+  not_in_datasheet with a one-line reason. A part that genuinely has no supply
+  rail and an extraction that lost one must not look the same.

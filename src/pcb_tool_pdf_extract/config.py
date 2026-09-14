@@ -45,6 +45,7 @@ class Settings:
     chunks_dir: Path
     output_dir: Path
     prompts_dir: Path
+    schema_dir: Path
     schema_path: Path
     backend: str  # "openai" | "claude" | "claude-code"
     model_name: str
@@ -65,6 +66,7 @@ class Settings:
             chunks_dir=step1_dir / "chunks",
             output_dir=Path(os.getenv("PDF_OUTPUT_DIR", str(workspace / "pcb_tool_pdf_output"))),
             prompts_dir=root / "prompts",
+            schema_dir=root / "schema",
             schema_path=root / "schema" / "component_profile_schema.md",
             backend=os.getenv("DATASHEET_BACKEND", "openai"),
             model_name=os.getenv("DATASHEET_MODEL", "gpt-5.4"),

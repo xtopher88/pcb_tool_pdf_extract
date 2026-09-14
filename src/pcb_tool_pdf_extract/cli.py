@@ -16,6 +16,7 @@ from . import batch_api
 from .extract_profile import (
     PASSES,
     PASS_NAMES,
+    effective_hints,
     get_pass,
     load_system_prompt,
     recommend_passes,
@@ -28,6 +29,13 @@ from .extract_profile import (
     select_for_pass,
 )
 from .hashing import content_sha256, file_sha256
+from .part_types import (
+    PART_TYPE_NAMES,
+    normalize_category,
+    schema_for,
+    section_needs,
+    taxonomy_markdown,
+)
 from .llm_client import EFFORT_CHOICES, first_text_block, make_client
 from .pdf_extract import extract_pdf_text, save_extracted_text
 from .provenance import SIDECAR_NAME, harvest, load_sidecar, sidecar_stub
@@ -94,7 +102,8 @@ def cmd_chunk(pdf_name: str) -> None:
 
 
 def _prepare_request(settings: Settings, pdf_name: str,
-                     pass_name: str | None = None) -> tuple[str, str, str]:
+                     pass_name: str | None = None,
+                     category: str | None = None) -> tuple[str, str, str]:
     """Build the (system_prompt, user_prompt, stem) for one datasheet.
 
     Reads only local step-1 artefacts - no API call - so a batch run can
@@ -103,6 +112,12 @@ def _prepare_request(settings: Settings, pdf_name: str,
     With `pass_name`, chunks are chosen for that pass's sections rather than
     by budget alone; the schema is narrowed to the keys the pass produces so
     the model is not asked for sections it was not given the text for.
+
+    With `category`, both halves narrow again: selection keeps the sections
+    that part type is built from - a connector's mechanical drawing, a flash
+    part's command table - and the schema shown is that one type's contract
+    instead of all twelve. Without one the model is shown the taxonomy and
+    asked to choose, which is what the first pass of a run does.
     """
     stem = Path(pdf_name).stem
     chunks_path = settings.chunks_dir / f"{stem}.json"
@@ -111,13 +126,18 @@ def _prepare_request(settings: Settings, pdf_name: str,
     chunks = [Chunk(**c) for c in raw_chunks]
 
     system_prompt = load_system_prompt(settings.prompts_dir / "system.txt")
-    schema = settings.schema_path.read_text(encoding="utf-8")
+    schema = schema_for(category, settings.schema_dir, settings.schema_path)
+
+    label = f"{stem} [{pass_name}]" if pass_name else stem
+    if category:
+        label = f"{label} <{category}>"
 
     if pass_name:
         extraction_pass = get_pass(pass_name)
-        selection = select_for_pass(chunks, extraction_pass, settings.max_chars)
-        _report_selection(f"{stem} [{pass_name}]", selection)
-        _report_pass_coverage(chunks, extraction_pass, selection)
+        selection = select_for_pass(chunks, extraction_pass, settings.max_chars,
+                                    category)
+        _report_selection(label, selection)
+        _report_pass_coverage(chunks, extraction_pass, selection, category)
         schema = (
             f"{schema}\n\n"
             f"## This extraction pass\n\n"
@@ -128,8 +148,8 @@ def _prepare_request(settings: Settings, pdf_name: str,
             f"content from sections you were not given."
         )
     else:
-        selection = select_chunks(chunks, settings.max_chars)
-        _report_selection(stem, selection)
+        selection = select_chunks(chunks, settings.max_chars, category)
+        _report_selection(label, selection)
 
     user_prompt = prepare_user_prompt(
         datasheet_file=Path(pdf_name).name,
@@ -139,19 +159,21 @@ def _prepare_request(settings: Settings, pdf_name: str,
     return system_prompt, user_prompt, stem
 
 
-def _report_pass_coverage(chunks, extraction_pass, selection) -> None:
+def _report_pass_coverage(chunks, extraction_pass, selection,
+                          category: str | None = None) -> None:
     """Say how much of the pass's own material actually fitted.
 
     A pass that got all of its sections and one that got a fifth of them
     produce profiles that look alike, so the difference has to be visible
-    here.
+    here. Measured against the *effective* hints, so the sections a part type
+    adds count towards its own coverage.
     """
-    want = sum(len(c.text) for c in chunks if c.heading_hint in extraction_pass.hints)
+    hints = effective_hints(extraction_pass, category)
+    want = sum(len(c.text) for c in chunks if c.heading_hint in hints)
     if not want:
-        print(f"    no chunks matched this pass's sections; sending general content")
+        print("    no chunks matched this pass's sections; sending general content")
         return
-    got = sum(len(c.text) for c in selection.chunks
-              if c.heading_hint in extraction_pass.hints)
+    got = sum(len(c.text) for c in selection.chunks if c.heading_hint in hints)
     pct = 100 * got // want
     note = "" if pct == 100 else "  <- incomplete; raise DATASHEET_MAX_CHARS or split further"
     print(f"    own sections: {got:,}/{want:,} chars = {pct}%{note}")
@@ -300,11 +322,27 @@ def _note_superseded(settings: Settings, stem: str, new_path: Path) -> None:
           "and was left in place - delete it when you are happy with the new one")
 
 
+def _category_from(profile: dict | None) -> str | None:
+    """The part type a pass decided on, canonicalised, or None."""
+    if not isinstance(profile, dict):
+        return None
+    return normalize_category((profile.get("component") or {}).get("category"))
+
+
 def cmd_profile(pdf_name: str, backend: str | None = None,
                 effort: str | None = None,
-                passes: list[str] | str | None = None) -> None:
+                passes: list[str] | str | None = None,
+                category: str | None = None) -> None:
     settings = Settings.load()
     ensure_dirs(settings)
+
+    if category:
+        resolved = normalize_category(category)
+        if resolved is None:
+            raise ValueError(f"Unknown part type: {category!r}. "
+                             f"Choose from {', '.join(PART_TYPE_NAMES)}.")
+        category = resolved
+        print(f"  part type: {category} (given)")
 
     resolved_backend = backend or settings.backend
     resolved_effort = effort or settings.effort
@@ -320,7 +358,8 @@ def cmd_profile(pdf_name: str, backend: str | None = None,
         print(f"  passes: {', '.join(passes) if passes else 'none - datasheet fits one prompt'}")
 
     if not passes:
-        system_prompt, user_prompt, stem = _prepare_request(settings, pdf_name)
+        system_prompt, user_prompt, stem = _prepare_request(
+            settings, pdf_name, category=category)
         response = llm.generate_yaml_profile(system_prompt, user_prompt)
         _write_profile(settings, stem, response, resolved_backend,
                        settings.model_name, resolved_effort)
@@ -343,7 +382,8 @@ def cmd_profile(pdf_name: str, backend: str | None = None,
                 continue
 
         print(f"  pass: {pass_name} - {get_pass(pass_name).purpose}")
-        system_prompt, user_prompt, stem = _prepare_request(settings, pdf_name, pass_name)
+        system_prompt, user_prompt, stem = _prepare_request(
+            settings, pdf_name, pass_name, category)
         response = llm.generate_yaml_profile(system_prompt, user_prompt)
         try:
             by_pass[pass_name] = parse_yaml_response(response)
@@ -351,6 +391,17 @@ def cmd_profile(pdf_name: str, backend: str | None = None,
             # One pass failing must not lose the others - they are separate
             # requests and the rest of the profile is still worth writing.
             print(f"    pass {pass_name} did not return usable YAML: {error}")
+
+        # The schematic pass reads the front page and the pinout, so it is the
+        # pass that can name the part type. Carrying that into the later passes
+        # narrows both their chunk selection and the schema they are shown -
+        # the software pass for a flash part then asks for a command set rather
+        # than a register map. One source of truth: whatever the schematic pass
+        # decided, not a second opinion from a classifier.
+        if category is None:
+            category = _category_from(by_pass.get(pass_name))
+            if category:
+                print(f"    part type: {category} (from the {pass_name} pass)")
 
     if not by_pass:
         raise ValueError(f"No pass produced a usable profile for {pdf_name}")
@@ -374,8 +425,42 @@ def cmd_validate(profile_path: str) -> int:
         print(f"ERROR: {err}")
     for warn in result.warnings:
         print(f"warning: {warn}")
+    # A declared absence is a result, not a defect: it is the profile saying
+    # this datasheet has no such section, which is the answer a reviewer needs
+    # and the one an empty profile cannot give.
+    for path_name, reason in sorted(result.declared_absent.items()):
+        print(f"absent: {path_name}" + (f" - {reason}" if reason else ""))
     print("OK" if result.ok else "FAILED")
     return 0 if result.ok else 1
+
+
+def cmd_part_types(category: str | None = None) -> int:
+    """Print the taxonomy, or one part type's contract.
+
+    The rules live in code because selection, prompting and validation all read
+    them; this is how a person reads the same thing.
+    """
+    if category:
+        resolved = normalize_category(category)
+        if resolved is None:
+            print(f"Unknown part type: {category!r}")
+            print(f"Choose from: {', '.join(PART_TYPE_NAMES)}")
+            return 1
+        required, expected, optional = section_needs(resolved)
+        print(f"{resolved}\n")
+        print("required (invalid without):")
+        for path in required:
+            print(f"  {path}")
+        print("\nexpected (fill in, or declare under not_in_datasheet):")
+        for path in expected or ("(none)",):
+            print(f"  {path}")
+        print("\noptional:")
+        for path in optional or ("(none)",):
+            print(f"  {path}")
+        return 0
+
+    print(taxonomy_markdown())
+    return 0
 
 
 def _profiled_sources(output_dir: Path) -> dict[str, str]:
@@ -691,6 +776,11 @@ def main() -> None:
     p3.add_argument("--effort", choices=EFFORT_CHOICES,
                     help="Thinking effort, claude backend only "
                          "(overrides DATASHEET_EFFORT; default high)")
+    p3.add_argument("--category", metavar="TYPE",
+                    help="Part type, when it is already known "
+                         f"({', '.join(PART_TYPE_NAMES)}). Narrows both the "
+                         "sections selected and the schema shown to the model; "
+                         "otherwise the first pass decides it.")
 
     p4 = sub.add_parser("batch", help="Run all three steps for every PDF in pdf_input/ lacking a profile")
     p4.add_argument("--force", action="store_true", help="Reprocess even if a profile already exists")
@@ -711,6 +801,11 @@ def main() -> None:
 
     p5 = sub.add_parser("validate", help="Validate an existing profile YAML against the schema rules")
     p5.add_argument("profile_path")
+
+    p9 = sub.add_parser("part-types",
+                        help="Print the part taxonomy, or one type's section contract")
+    p9.add_argument("category", nargs="?",
+                    help=f"One of: {', '.join(PART_TYPE_NAMES)}")
 
     p6 = sub.add_parser("setup", help="First-run setup: choose LLM backend and store API key in .env (gitignored)")
     p6.add_argument("--backend", choices=_BACKEND_CHOICES,
@@ -739,13 +834,15 @@ def main() -> None:
         if chosen is not None and (not chosen or chosen == ["auto"]):
             chosen = "auto"
         cmd_profile(args.pdf_name, backend=args.backend, effort=args.effort,
-                    passes=chosen)
+                    passes=chosen, category=args.category)
     elif args.cmd == "batch":
         cmd_batch(force=args.force, backend=args.backend,
                   extractor=args.extractor, effort=args.effort,
                   sync=args.sync, resume=args.resume)
     elif args.cmd == "validate":
         raise SystemExit(cmd_validate(args.profile_path))
+    elif args.cmd == "part-types":
+        raise SystemExit(cmd_part_types(args.category))
     elif args.cmd == "setup":
         from .setup_env import cmd_setup
         cmd_setup(backend=args.backend, model=args.model)

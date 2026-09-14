@@ -5,6 +5,12 @@ from pathlib import Path
 import re
 
 from .chunking import Chunk, heading_tier
+from .part_types import (
+    HAL_COVERED_TYPES,
+    extra_hints_for_pass,
+    normalize_category,
+    promoted_headings,
+)
 from .validate_profile import validate_profile
 
 
@@ -44,7 +50,8 @@ class Selection:
         return self.included_chars / self.total_chars if self.total_chars else 1.0
 
 
-def select_chunks(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS) -> Selection:
+def select_chunks(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS,
+                  category: str | None = None) -> Selection:
     """Choose which chunks to send, keeping as much of the datasheet as fits.
 
     Selection is additive: everything is sent unless the budget forbids it.
@@ -60,7 +67,12 @@ def select_chunks(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS) -> Se
 
     Chunks are chosen by tier but returned in document order, so the excerpt
     still reads as a datasheet rather than as a pile of sections.
+
+    `category`, when known, raises that part type's own sections to tier 1.
+    The default tiers are written for ICs; for a connector or a switch the
+    mechanical drawing they drop first is the datasheet's whole content.
     """
+    promoted = promoted_headings(category)
     total = sum(len(chunk.text) for chunk in chunks)
     if not chunks:
         return Selection([], [], 0, 0)
@@ -69,7 +81,7 @@ def select_chunks(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS) -> Se
     # least useful sections rather than its last ones.
     order = sorted(
         range(len(chunks)),
-        key=lambda i: (heading_tier(chunks[i].heading_hint), i),
+        key=lambda i: (heading_tier(chunks[i].heading_hint, promoted), i),
     )
 
     kept: set[int] = set()
@@ -87,10 +99,11 @@ def select_chunks(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS) -> Se
 
 
 def select_relevant_chunks(
-    chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS
+    chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS,
+    category: str | None = None,
 ) -> list[Chunk]:
     """Chunks to send, in document order."""
-    return select_chunks(chunks, max_chars).chunks
+    return select_chunks(chunks, max_chars, category).chunks
 
 
 # --- extraction passes ------------------------------------------------------
@@ -164,12 +177,6 @@ def get_pass(name: str) -> ExtractionPass:
     raise ValueError(f"Unknown pass: {name!r}. Choose from {', '.join(PASS_NAMES)}.")
 
 
-#: Profile categories whose register map a vendor HAL already covers.
-#: Firmware for these is written against STM32Cube, the Pico SDK or similar,
-#: not against the register map directly.
-HAL_COVERED_CATEGORIES = frozenset({"mcu", "processor", "soc", "fpga"})
-
-
 def skip_registers_reason(profile: dict) -> str | None:
     """Why the register pass should be skipped for this part, or None.
 
@@ -181,8 +188,8 @@ def skip_registers_reason(profile: dict) -> str | None:
     which a single prompt reaches 22%). Extracting a fifth of a register map
     nobody would use is worse than not extracting it: it looks complete.
     """
-    category = str((profile.get("component") or {}).get("category", "")).strip().lower()
-    if category in HAL_COVERED_CATEGORIES:
+    category = normalize_category((profile.get("component") or {}).get("category"))
+    if category in HAL_COVERED_TYPES:
         return (
             f"category '{category}' is covered by a vendor HAL; register-level "
             "extraction skipped in favour of the vendor's own headers"
@@ -204,10 +211,24 @@ def recommend_passes(chunks: list[Chunk], max_chars: int = DEFAULT_MAX_CHARS) ->
     return [] if total <= max_chars else list(PASS_NAMES)
 
 
+def effective_hints(extraction_pass: ExtractionPass,
+                    category: str | None = None) -> frozenset[str]:
+    """Heading names this pass should select, for this part type.
+
+    The pass hints are the sections every part has; the part type adds the
+    ones only it has. A memory part's command table is its driver contract and
+    belongs to the software pass, and a connector's mechanical drawing to the
+    schematic pass - neither is in a list written for ICs in general.
+    """
+    return frozenset(extraction_pass.hints) | extra_hints_for_pass(
+        category, extraction_pass.name)
+
+
 def select_for_pass(
     chunks: list[Chunk],
     extraction_pass: ExtractionPass,
     max_chars: int = DEFAULT_MAX_CHARS,
+    category: str | None = None,
 ) -> Selection:
     """Chunks for one pass: its own sections, plus identity, plus what fits.
 
@@ -224,6 +245,8 @@ def select_for_pass(
     if not chunks:
         return Selection([], [], 0, 0)
 
+    hints = effective_hints(extraction_pass, category)
+    promoted = promoted_headings(category)
     total = sum(len(chunk.text) for chunk in chunks)
     kept: set[int] = set()
     used = 0
@@ -253,7 +276,7 @@ def select_for_pass(
 
     # 2. The pass's own sections, in document order.
     for index, chunk in enumerate(chunks):
-        if chunk.heading_hint in extraction_pass.hints:
+        if chunk.heading_hint in hints:
             take(index)
 
     # 3. Top up with everything else - but only when the whole document fits.
@@ -267,7 +290,8 @@ def select_for_pass(
     #    the split exists to serve.
     if total <= max_chars:
         for index in sorted(range(len(chunks)),
-                            key=lambda i: (heading_tier(chunks[i].heading_hint), i)):
+                            key=lambda i: (heading_tier(chunks[i].heading_hint,
+                                                        promoted), i)):
             take(index)
 
     selected = [chunk for i, chunk in enumerate(chunks) if i in kept]
@@ -345,6 +369,8 @@ Requirements:
 - Use exact pin names and register names from the datasheet.
 - Add concise notes where the datasheet imposes a design constraint.
 - If a field is uncertain, omit it instead of guessing.
+- An expected section the datasheet does not have goes under `not_in_datasheet`
+  with a one-line reason, not silently omitted.
 
 Schema:
 {schema_markdown}

@@ -96,6 +96,11 @@ so on. Matches must look like headings - short, optionally section-numbered
 lines - so a paragraph mentioning "the Electrical Characteristics table" does
 not mislabel a page.
 
+What gets dropped first also depends on the part. The tiers are written for
+ICs, where a package drawing is the last thing worth sending; for a connector
+or a switch that drawing is the datasheet. Each part type names the sections
+it is built from and those are kept first - see [Part types](#part-types).
+
 ## Extraction passes
 
 A 1,380-page SoC and a 9-page MOSFET do not fit the same prompt. RP2350 is
@@ -139,8 +144,8 @@ Extracting a fifth of a register map nobody would use is worse than not
 extracting it, because it looks complete.
 
 So under `--passes auto` the register pass is skipped when the schematic pass
-reports a HAL-covered `component.category` (`mcu`, `processor`, `soc`,
-`fpga`). Peripheral ICs keep it - their registers are exactly the contract a
+reports a HAL-covered `component.category` - `mcu`, and the aliases that
+resolve to it (`processor`, `soc`, `fpga`). Peripheral ICs keep it - their registers are exactly the contract a
 driver is written against, which is why the ADS114S06B's 18 registers,
 ST7567's 23 and M95P32-I's 4 earn their place. Naming the pass explicitly
 (`--passes registers`) always runs it.
@@ -220,8 +225,12 @@ pcb_tool_pdf_extract extract-text MCP73831.pdf            # -> pdf_step1/MCP7383
 pcb_tool_pdf_extract chunk MCP73831.pdf                   # -> pdf_step1/chunks/MCP73831.json
 pcb_tool_pdf_extract profile MCP73831.pdf                 # -> pcb_tool_pdf_output/MCP73831.yaml + .meta.json
 
-# Re-validate a profile against the schema rules
+# Re-validate a profile against its part type's contract
 pcb_tool_pdf_extract validate MCP73831.yaml
+
+# The part taxonomy, or one type's section contract
+pcb_tool_pdf_extract part-types
+pcb_tool_pdf_extract part-types connector
 ```
 
 Options:
@@ -238,6 +247,9 @@ Options:
 - `--sync` (batch only) — profile one datasheet at a time instead of using the
   Batch API.
 - `--resume BATCH_ID` (batch only) — collect a previously submitted batch.
+- `--category TYPE` (profile only) — the part type, when it is already known.
+  Narrows both the sections selected and the schema shown to the model; see
+  [Part types](#part-types).
 
 ## Batch runs and cost
 
@@ -358,14 +370,86 @@ Configuration (managed by `pcb_tool_pdf_extract setup`; env vars override `.env`
 | `ANTHROPIC_API_KEY` | for `claude` backend | — |
 | `PDF_WORKSPACE` | parent of the data dirs | repo parent |
 
-## Output schema
+## Part types
 
-The component profile schema (the collaboration contract) is defined in
-[schema/component_profile_schema.md](schema/component_profile_schema.md):
-categories (sensor, power, mcu, mux, interface, passive), required sections
-per category, field reference, and naming conventions. Profiles are validated
-against it after LLM extraction; the extractor is instructed to omit rather
-than guess.
+A buck regulator has a feedback network and no register map; a USB-C
+receptacle has neither, and no supply rail either. One schema cannot hold
+both, so a profile is held to the contract for its **part type**:
+
+| | |
+|---|---|
+| `sensor` | senses or converts a physical quantity and reports it digitally |
+| `power` | converts, regulates or gates a supply rail |
+| `mcu` | runs firmware: microcontroller, microprocessor, SoC, FPGA |
+| `memory` | stores data, addressed by command rather than by register |
+| `interface` | moves signals between buses, domains or connectors |
+| `display` | drives a display panel, or is a module with one attached |
+| `logic` | a fixed digital function with no programmable state |
+| `discrete` | one junction or one channel: MOSFET, diode, LED, optocoupler |
+| `connector` | contacts, a shell, no active silicon |
+| `electromechanical` | switch, encoder, relay, buzzer, motor |
+| `clock` | crystal, resonator, oscillator, clock buffer |
+| `passive` | R, L, C, ferrite, fuse, varistor, networks |
+
+`pcb_tool_pdf_extract part-types` prints the full table with what belongs in
+each and, crucially, where a part does *not* belong ("a bare MOSFET or diode
+-> discrete"). A bare enum makes a model pick the nearest word; naming the
+neighbour is what keeps MOSFETs out of `passive`. `part-types <type>` prints
+one type's section contract, and `component.subtype` carries the precise
+function an enum cannot — "SPI NOR flash", "rotary encoder", "solid state
+relay".
+
+The previous six categories had `passive` absorbing a toggle switch, a
+connector drawing and a MOSFET, then required each of them to declare a supply
+rail. Three of seven validation failures were that rule alone — validation
+reporting a schema defect as a data defect.
+
+### Required, expected, or absent on purpose
+
+Each type declares every section at one of three levels. **Required** sections
+a part cannot meaningfully lack. **Optional** ones are included when the
+datasheet supports them. **Expected** ones must be filled in *or* declared:
+
+```yaml
+not_in_datasheet:
+  schematic.feedback_network: "fixed-output device; output set internally"
+  schematic.supply: "passive switch; no supply rail"
+```
+
+That distinction is the point. Before it, an absent section failed validation
+identically whether extraction lost it or the datasheet never had it — and a
+part that genuinely has no supply rail could never pass. It is the same rule
+the rest of the pipeline already follows: truncation is reported, withheld
+tables carry a reason, skipped passes are named in `.meta.json`.
+
+### What the model is shown
+
+The type narrows both halves of the prompt. The schema is a core
+([schema/component_profile_schema.md](schema/component_profile_schema.md))
+plus that type's own fragment (`schema/types/<type>.md`), so a MOSFET's prompt
+carries no register-map schema and a flash part's carries a command-set block
+instead of a feedback network:
+
+| Schema shown | Characters |
+|---|---|
+| every category's rules (schema 1.0) | 14,150 |
+| core + one type (schema 2.0) | 9,800–15,300 |
+| core + taxonomy + every type (no category known yet) | 40,400 |
+
+Selection narrows the same way: each type names the sections it is built from
+and those are kept first when the budget bites. A connector's mechanical
+drawing is tier 3 for an IC — the first thing dropped — and is the whole
+content of a connector datasheet. Measured on W25Q16JV at a deliberately tight
+budget, knowing the part is `memory` takes the software pass from 1 chunk of
+general text to 4 including the full command table.
+
+Pass `--category` when you already know the type; otherwise the first pass
+decides it and the later passes inherit it. Category comes from one place
+only — a second classifier would eventually disagree with the first, which is
+the problem `merge_profiles` already had to solve once for `part_number`.
+
+Profiles are validated against the contract after extraction; the extractor is
+instructed to omit rather than guess.
 
 Every step-1 file and profile carries two hashes (see
 [the plan](pdf-pcb_tool_pdf_extraction-plan.md#hashing)):

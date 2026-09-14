@@ -51,97 +51,76 @@ extraction rework, and they are the cheapest way to confirm it worked:
 | RP2040 | missing `schematic.decoupling` |
 | ST7567 | `component.package` is required |
 
-Some should resolve on regeneration; some will not, because the rules
-themselves are wrong - see §2. Three of these seven fail only because
-`passive` is required to have `schematic.supply`. Fix §2 before reading much
-into a re-validation run.
+That table predates schema 2.0. The three failures caused by `passive`
+requiring `schematic.supply` are gone - the rule was wrong, not the data - and
+the remaining ones now name real gaps. Re-run **step 2** before §1.1: the
+chunk files predate the new heading rules. See §2.
 
 ---
 
 ## 2. Part taxonomy and category-driven schema
 
-A category-driven schema already exists - `schema_rules.REQUIRED_BY_CATEGORY`
-maps category to required sections, the schema doc carries the same table, and
-the model emits `component.category`, which is already acted on (the register
-pass reads it). What is missing is not the mechanism but a taxonomy that fits
-the parts, and rules that are true.
+**Done 2026-09-08 (schema 2.0), except 2.5.** Twelve part types in
+`part_types.py`, read by chunk selection, prompt assembly and validation
+alike; required/expected/optional with `not_in_datasheet` for a declared
+absence; per-type schema fragments under `schema/types/`; type-aware heading
+promotion and six new heading rules. See the plan's Status section for the
+measurements.
 
-This is the root of several of the validation failures in §1.2, which is why
-it comes before the rest.
+Consequences for the items in §1:
 
-### 2.1 The taxonomy is too coarse
-
-Six categories exist - `sensor`, `power`, `mcu`, `mux`, `interface`,
-`passive` - and `passive` has become a dumping ground for everything that is
-not an IC:
-
-| Part | What it is | Filed as |
-|---|---|---|
-| `100` | E-Switch SPDT toggle switch | `passive` |
-| `2d53d8d8...` | USB-C connector drawing | `passive` |
-| `BSS316N` | MOSFET | `passive` |
-| `PEC12R` | Rotary encoder | `passive` |
-| `M95P32-I`, `W25Q16JV` | EEPROM / flash | `interface` |
-
-None of the first four is passive in the electronics sense, and the last two
-are memory. The model picked the least-wrong option available to it.
-
-Missing categories, at least: `discrete` (MOSFET, diode, transistor),
-`connector`, `electromechanical` (switch, encoder, relay), `memory`,
-`display`. Each needs a required-sections row reflecting what such parts
-actually have.
-
-### 2.2 The required sections are wrong for `passive`
-
-`passive` requires `schematic.supply`. **That alone causes 3 of the 7
-validation failures** (`100`, `2d53d8d8...`, `BSS316N`). A connector, a toggle
-switch and a MOSFET have no supply rail, so the requirement can never be
-satisfied - validation is reporting a schema defect as a data defect.
-
-Fix the table alongside 2.1; the two are one change.
-
-### 2.3 Distinguish "missing" from "not applicable"
-
-The more important half. Today an absent section fails validation identically
-whether extraction lost it or the datasheet never had it. BSS316N genuinely
-has no supply section - saying so is a valid answer, and materially different
-from having missed one.
-
-Sections should be *expected* per category, satisfiable either by content or
-by an explicit `not_in_datasheet` marker. This is the same distinction the
-rest of the pipeline already makes: truncation is reported, withheld tables
-are recorded with a reason, skipped passes are named in `.meta.json`.
-
-### 2.4 Narrow the schema shown to the model
-
-Every prompt currently carries all **14,150 characters** of the schema - every
-category's rules - regardless of the part or the pass. Showing only the
-relevant category's contract would sharpen the prompt and cost nothing. The
-pass already appends its own instructions; the category could narrow the
-schema the same way.
+- **Chunk files are stale.** The new heading rules (`command set`, `truth
+  table`, `contact ratings`, `optical characteristics`, `boot configuration`,
+  `mechanical specifications`) only take effect once step 2 is re-run. Do that
+  before §1.1.
+- **Four profiles are filed under the wrong type.** `100` and `PEC12R` are
+  `electromechanical`, `2d53d8d8...` is `connector`, `BSS316N` is `discrete`;
+  all four are still `passive`. Regeneration should fix them; pass
+  `--category` if it does not.
+- Re-validating the corpus under the new rules: **none** of the failures is a
+  schema defect any more. What remains is either genuinely missing content
+  (ADS114S06B has no pinout, gqrelays none either) or a section the new
+  contracts expect and the old extraction never asked for
+  (`schematic.clock_sources` and `schematic.boot_config` on both MCUs).
+- `component.package` is now a warning rather than an error - ST7567 failed
+  validation on that alone, and a controller die sold bonded to a module has
+  no package of its own.
 
 ### 2.5 Add a cheap identify pre-pass
 
-Category is decided *during* extraction, which is too late to shape it. A
-front-page-only pass (~8K characters, the identity preamble that every pass
-already receives) returning just part number, manufacturer and category would
-let everything downstream be category-aware:
+Still open, and now the largest single win left. Category is decided *during*
+extraction, which is too late to shape it: with no category the model is shown
+the core, the taxonomy and every type's fragment - **40.4K characters** against
+9.8-15.3K once the type is known. A front-page-only pass (~8K characters, the
+identity preamble every pass already receives) returning part number,
+manufacturer and category would remove that:
 
-- the model sees only its category's schema (2.4)
+- the model sees only its category's schema
+- chunk selection promotes that type's own sections from the first pass
 - pass selection can skip registers for an MCU without waiting for the
-  schematic pass to finish
+  schematic pass
 - validation applies the right rules from the start
 - a colliding or unusable part number is caught before three passes are paid
   for
 
-One small call added to a run that already costs 200K+ characters.
+`part_types.taxonomy_markdown()` already generates the table such a prompt
+needs, so the pre-pass and the extraction cannot drift apart on what a
+category means.
 
 **Do not add a separate classifier.** Category must keep coming from one
 place. Two sources of truth for part type will disagree, and resolving that
 is the problem `merge_profiles` already had to solve once for
-`component.part_number`.
+`component.part_number`. `cmd_profile` already threads the category from the
+first pass into the later ones; a pre-pass replaces where it comes from, not
+how many opinions there are.
 
----
+Related: a private prototype of this exists in `llm_kicad`
+(`scripts/identify.py`, `prompts/identify.txt`) with a deterministic tier-1
+scorer and an LLM tier 2. Its prompt carries the old six categories and a
+`category_fit: forced` escape hatch invented because they did not cover
+flash, displays, connectors, relays, switches or MOSFETs - all six of which
+are now types of their own. Port it against `taxonomy_markdown()` and drop
+the escape hatch.
 
 ## 3. Pipeline gaps
 
@@ -252,7 +231,8 @@ worthless. The threshold catches empty PDFs but not near-empty ones.
 - CI: golden-fixture diffs in this repo, hash re-derivation in the data repo
 - `tests/fixtures/` with permissively licensed PDFs and golden outputs
 - The component profile schema is still markdown prose; the formal JSON Schema
-  is open — and §2 has to land first, since it changes both the category list
-  and what each category requires
+  is open. §2 has landed, so the category list and the per-type contracts are
+  now settled and machine-readable in `part_types.py` - a generator could emit
+  JSON Schema from it rather than a second hand-written copy
 - Raw-layer output for *schematic* PDFs (text boxes, vectors, coordinates).
   The pipeline targets *datasheet* PDFs; this remains design-only.
