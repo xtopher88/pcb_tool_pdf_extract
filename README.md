@@ -179,6 +179,69 @@ characters and no single prompt holds it. For a part like that, prefer citing
 the datasheet from `firmware/references.md` over pre-extracting a register map
 nobody reads end to end.
 
+## Pin functions
+
+A pin-map optimiser needs to know what every MCU pin can do. KiCad symbols
+carry that as `alternate` pin functions for some families (STM32) and not
+others (RP2350: none at all), so the profile carries it instead, in
+`schematic.pin_functions`: one table per package, every package pin exactly
+once, each GPIO with its function-select row.
+
+```yaml
+schematic:
+  pin_functions:
+    - package: QFN-80
+      parts: [RP2350B, RP2354B]
+      source: "RP2350 datasheet RP-008373-DS-4; functions: Table 3 ..., PDF pages 18-20 (printed 17-19); ..."
+      method: parsed            # parsed | model | manual
+      selectors: [F0, F1, ..., F11]
+      pins:
+        - pin: 49
+          name: GPIO40_ADC0
+          gpio: 40
+          functions: {F1: SPI1 RX, F2: UART1 TX, F3: I2C0 SDA, F4: PWM8 A, ...}
+          analog: ADC0
+          notes: ["Type: Digital IO / Analogue", "Reset State: Pull-Down", ...]
+      notes: [package-level facts, each with its page]
+```
+
+**The model never writes it.** A 48 x 12 grid of `UART0 TX` / `UART1 TX` /
+`PWM8 A` is exactly what a model retypes with quiet mistakes, and the schema
+fragment tells it to leave the section out. `pin-functions` parses it instead:
+
+- **Function grids from PDF geometry.** Column bands come from the header
+  labels, row bands from the drawn rules, and every cell line must start on a
+  column edge or the parse fails. The markdown renderer cannot be used here:
+  on a continuation page where one column is empty in every row it drops the
+  column and shifts every later cell left (RP2350's Table 3 and Table 677
+  both lose F0 that way, and Table 677 merges GPIO23 and GPIO24 into one
+  row).
+- **Every copy of a grid is parsed and must agree.** RP2350 prints its
+  function table twice (section 1.2.3 and 9.4); both copies agree cell for
+  cell.
+- **Pin lists from the step-1 markdown**, which survive intact, must give
+  every package pin once. **Pinout figures** supply pins the lists omit
+  (RP2350's VREG_FB) and must agree with the lists.
+
+Where a datasheet's tables are is data: `pin_specs/<name>.yaml` names the
+pages (1-based PDF pages; the printed page is usually offset), header labels,
+packages and parts. Anything the tables cannot give - an exposed pad's
+number, a fact stated only in prose, a correction to the datasheet's own
+error - is entered there by hand with its page and reason, and carried into
+the output. RP2350 DS-4 needs one such correction: Table 1679 lists QFN-60
+pin 54 as both IOVDD and QSPI_IOVDD.
+
+`pin-functions` writes `<profile>.pin_functions.yaml` (the tables plus every
+cross-check it ran) and merges it into the profile from the same PDF if there
+is one; `profile` merges it again whenever it rewrites that profile, so a
+re-extraction never drops the parsed table. `.meta.json` records the section
+under `sections` with its method, spec and content hash.
+
+`render-md <profile>` writes `<profile>.md` beside the YAML: every section,
+with the pin-function table laid out for checking against the PDF - source
+pages first, repeated per-pin notes as numbered footnotes. It is generated;
+edit the YAML and re-render.
+
 ## Install
 
 Python 3.11+.
@@ -227,6 +290,12 @@ pcb_tool_pdf_extract profile MCP73831.pdf                 # -> pcb_tool_pdf_outp
 
 # Re-validate a profile against its part type's contract
 pcb_tool_pdf_extract validate MCP73831.yaml
+
+# An MCU's pin and function-select tables, parsed without a model (see below)
+pcb_tool_pdf_extract pin-functions RP2350                 # -> pcb_tool_pdf_output/RP2350.pin_functions.yaml
+
+# A profile as markdown, beside its YAML
+pcb_tool_pdf_extract render-md RP2350                     # -> pcb_tool_pdf_output/RP2350.md
 
 # The part taxonomy, or one type's section contract
 pcb_tool_pdf_extract part-types

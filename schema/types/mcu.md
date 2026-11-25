@@ -35,6 +35,32 @@ needs instead is the part's power, clock, boot and debug wiring.
 `strapping_pins` is the field a schematic review depends on: a pin sampled at
 reset and reused afterwards is where dual-purpose wiring goes wrong.
 
+### `schematic.pin_functions` — what each pin can do, per package
+
+**Do not fill this section.** It is built from the datasheet's pinout and
+function-select tables by a table parser and merged into the profile after
+extraction, because a 48 x 12 table is exactly what gets retyped with quiet
+mistakes. Leave it out of your output; it is described here so the merged
+profile has one documented shape.
+
+```yaml
+  pin_functions:             # one entry per package the datasheet covers
+    - package: string        # e.g. "QFN-80"; matches component.package or a variant's
+      parts: [string]        # part numbers sold in this package, e.g. ["RP2350B", "RP2354B"]
+      source: string         # document + revision, section, table names, pages
+      method: enum           # parsed | model | manual - how this table was produced
+      selectors: [string]    # function-select column names, in datasheet order, e.g. ["F0", ..., "F11"]
+      pins:                  # every package pin exactly once, power pins included
+        - pin: int|string    # package pin number, as the KiCad symbol numbers it
+          name: string       # pin name in the datasheet, e.g. "GPIO40", "IOVDD"
+          gpio: int          # GPIO index, when the pin is a GPIO
+          functions:         # selector -> function, only selectors with a function
+            F1: string       #   e.g. "SPI1 RX"
+          analog: string     # analog function, e.g. "ADC0"
+          notes: [string]    # per-pin limits: 5 V tolerance, strapping, errata, reset state
+      notes: [string]        # package-level facts, e.g. which GPIOs exist only here
+```
+
 ### Supplies and decoupling
 
 `schematic.supply` must list **every** rail separately — VDD, VDDA, VDDIO,

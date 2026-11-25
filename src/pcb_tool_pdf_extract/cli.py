@@ -41,6 +41,18 @@ from .pdf_extract import extract_pdf_text, save_extracted_text
 from .provenance import SIDECAR_NAME, harvest, load_sidecar, sidecar_stub
 from .tables import audit
 from .validate_profile import validate_profile
+from .pin_tables import (
+    PinTableError,
+    build as build_pin_functions,
+    find_sidecar,
+    load_page_texts,
+    load_spec,
+    merge_into_profile,
+    section_provenance,
+    sidecar_path,
+    write_sidecar,
+)
+from .render_md import render_profile
 
 _EXTRACTOR_CHOICES = ["pymupdf4llm", "pymupdf", "docling", "auto"]
 _BACKEND_CHOICES = ["openai", "claude", "claude-code"]
@@ -262,6 +274,18 @@ def _write_profile(settings: Settings, stem: str, response_text: str,
     profile, issues = parse_and_validate(response_text)
 
     source_sha256 = extracted["source_sha256"]
+    # A parsed pin-function table outranks anything the model wrote, and a
+    # re-run of `profile` must not silently drop it - so it is merged back in
+    # here, from the sidecar `pin-functions` wrote for this same PDF.
+    sections: dict[str, dict] = {}
+    sidecar = find_sidecar(settings.output_dir, source_sha256)
+    if sidecar:
+        merge_into_profile(profile, sidecar)
+        sections["schematic.pin_functions"] = section_provenance(sidecar)
+        result = validate_profile(profile)
+        issues = [*result.errors, *result.warnings]
+        print(f"  merged schematic.pin_functions from "
+              f"pin_functions/{sidecar['profile']}.yaml")
     part_number = _part_number_stem(profile)
     if part_number:
         out_stem = _resolve_out_stem(settings, part_number, source_sha256)
@@ -289,6 +313,8 @@ def _write_profile(settings: Settings, stem: str, response_text: str,
         # skipped the pass are otherwise indistinguishable.
         **({"passes_run": passes_run} if passes_run else {}),
         **({"passes_skipped": passes_skipped} if passes_skipped else {}),
+        # Sections produced by something other than the passes above.
+        **({"sections": sections} if sections else {}),
         # Carried through from step 1 - the Zone.Identifier stream it came
         # from may not exist by the time anyone reads this profile.
         **{key: extracted.get(key) for key in _PROVENANCE_FIELDS},
@@ -329,6 +355,17 @@ def _category_from(profile: dict | None) -> str | None:
     return normalize_category((profile.get("component") or {}).get("category"))
 
 
+def _keep_raw(settings: Settings, stem: str, pass_name: str, response: str) -> None:
+    """Save a model response before anything can fail on it.
+
+    A pass on a large datasheet is the expensive part of the pipeline; a bug
+    in parsing, merging or hashing afterwards must not cost a re-run.
+    """
+    raw_dir = settings.output_dir / ".raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / f"{stem}.{pass_name}.txt").write_text(response, encoding="utf-8")
+
+
 def cmd_profile(pdf_name: str, backend: str | None = None,
                 effort: str | None = None,
                 passes: list[str] | str | None = None,
@@ -361,6 +398,7 @@ def cmd_profile(pdf_name: str, backend: str | None = None,
         system_prompt, user_prompt, stem = _prepare_request(
             settings, pdf_name, category=category)
         response = llm.generate_yaml_profile(system_prompt, user_prompt)
+        _keep_raw(settings, stem, "single", response)
         _write_profile(settings, stem, response, resolved_backend,
                        settings.model_name, resolved_effort)
         return
@@ -385,6 +423,7 @@ def cmd_profile(pdf_name: str, backend: str | None = None,
         system_prompt, user_prompt, stem = _prepare_request(
             settings, pdf_name, pass_name, category)
         response = llm.generate_yaml_profile(system_prompt, user_prompt)
+        _keep_raw(settings, stem, pass_name, response)
         try:
             by_pass[pass_name] = parse_yaml_response(response)
         except ValueError as error:
@@ -460,6 +499,95 @@ def cmd_part_types(category: str | None = None) -> int:
         return 0
 
     print(taxonomy_markdown())
+    return 0
+
+
+def cmd_pin_functions(name: str) -> int:
+    """Parse a datasheet's pin tables per `pin_specs/<name>.yaml`.
+
+    Writes `<profile>.pin_functions.yaml` beside the profiles and, when a
+    profile from the same PDF exists, merges the tables into it. Any parse
+    failure or disagreement between sources writes nothing.
+    """
+    settings = Settings.load()
+    spec_path = Path(name)
+    if not spec_path.is_file():
+        spec_path = settings.repo_root / "pin_specs" / f"{name}.yaml"
+    if not spec_path.is_file():
+        print(f"No pin spec {name!r} (looked for {spec_path})")
+        return 1
+    spec = load_spec(spec_path)
+    pdf_path = _resolve_pdf(settings, spec["datasheet"])
+    step1_path = settings.step1_dir / f"{pdf_path.stem}.json"
+    if not step1_path.is_file():
+        print(f"No step-1 text for {pdf_path.name}; run extract-text first")
+        return 1
+    step1 = json.loads(step1_path.read_text(encoding="utf-8"))
+    if step1.get("source_sha256") != file_sha256(pdf_path):
+        print(f"{step1_path.name} was extracted from a different PDF than "
+              f"{pdf_path.name}; re-run extract-text")
+        return 1
+
+    try:
+        result = build_pin_functions(spec, pdf_path, load_page_texts(step1_path))
+    except PinTableError as error:
+        print(f"ERROR: {error}\nFAILED")
+        return 1
+    for line in result.checks:
+        print(f"  check: {line}")
+    if result.errors:
+        for line in result.errors:
+            print(f"ERROR: {line}")
+        print("FAILED - nothing written")
+        return 1
+
+    out_path = sidecar_path(settings.output_dir, spec["profile"])
+    record = write_sidecar(out_path, spec, pdf_path, result)
+    print(f"Wrote {out_path}")
+
+    stem = _profiled_sources(settings.output_dir).get(record["source_sha256"])
+    if stem is None:
+        print("  no profile from this PDF yet; `profile` merges the tables when it runs")
+        return 0
+    _merge_pin_functions(settings, stem, record)
+    return 0
+
+
+def _merge_pin_functions(settings: Settings, stem: str, record: dict) -> None:
+    profile_path = settings.output_dir / f"{stem}.yaml"
+    meta_path = settings.output_dir / f"{stem}.meta.json"
+    profile = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    merge_into_profile(profile, record)
+    profile_path.write_text(yaml.safe_dump(profile, sort_keys=False, allow_unicode=True),
+                            encoding="utf-8")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["profile_content_sha256"] = content_sha256(profile)
+    meta.setdefault("sections", {})["schematic.pin_functions"] = section_provenance(record)
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"Merged into {profile_path}")
+    result = validate_profile(profile)
+    print(f"  profile validation: {'OK' if result.ok else 'FAILED'}")
+    for err in result.errors:
+        print(f"  ERROR: {err}")
+
+
+def cmd_render_md(profile_name: str) -> int:
+    """Write `<profile>.md` beside the YAML, generated so the two cannot drift."""
+    settings = Settings.load()
+    path = Path(profile_name)
+    if not path.is_file():
+        path = settings.output_dir / (profile_name if profile_name.endswith(".yaml")
+                                      else f"{profile_name}.yaml")
+    if not path.is_file():
+        print(f"No profile {profile_name!r} (looked for {path})")
+        return 1
+    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
+    meta_path = path.with_name(path.name[: -len(".yaml")] + ".meta.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    out_path = path.with_suffix(".md")
+    out_path.write_text(render_profile(profile, meta, source_name=path.name),
+                        encoding="utf-8")
+    print(f"Wrote {out_path}")
     return 0
 
 
@@ -807,7 +935,16 @@ def main() -> None:
     p9.add_argument("category", nargs="?",
                     help=f"One of: {', '.join(PART_TYPE_NAMES)}")
 
-    p6 = sub.add_parser("setup", help="First-run setup: choose LLM backend and store API key in .env (gitignored)")
+    p10 = sub.add_parser("pin-functions",
+                         help="Parse an MCU's pin and function-select tables "
+                              "into schematic.pin_functions (no LLM)")
+    p10.add_argument("spec", help="Spec name in pin_specs/ (e.g. RP2350) or a path")
+
+    p11 = sub.add_parser("render-md",
+                         help="Render a profile to markdown beside its YAML")
+    p11.add_argument("profile", help="Profile name (e.g. RP2350) or path")
+
+    p6 = sub.add_parser("setup",help="First-run setup: choose LLM backend and store API key in .env (gitignored)")
     p6.add_argument("--backend", choices=_BACKEND_CHOICES,
                     help="Skip the backend prompt")
     p6.add_argument("--model", help="Override the backend's default model")
@@ -843,6 +980,10 @@ def main() -> None:
         raise SystemExit(cmd_validate(args.profile_path))
     elif args.cmd == "part-types":
         raise SystemExit(cmd_part_types(args.category))
+    elif args.cmd == "pin-functions":
+        raise SystemExit(cmd_pin_functions(args.spec))
+    elif args.cmd == "render-md":
+        raise SystemExit(cmd_render_md(args.profile))
     elif args.cmd == "setup":
         from .setup_env import cmd_setup
         cmd_setup(backend=args.backend, model=args.model)

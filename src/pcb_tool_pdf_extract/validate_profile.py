@@ -80,6 +80,86 @@ def _present_sections(profile: dict[str, Any]) -> set[str]:
     return present
 
 
+PIN_FUNCTION_METHODS = ("parsed", "model", "manual")
+
+
+def check_pin_functions(tables: Any) -> list[str]:
+    """Errors in `schematic.pin_functions`; an empty list when it is sound.
+
+    The section exists to be trusted by a pin-map optimiser, so the checks are
+    the ones whose failure would mislead it: a package pin listed twice (two
+    rows claim the same copper), a GPIO listed twice (one function set would
+    shadow the other), and a table with no stated source or method (nobody
+    could check it against the PDF, or tell a parsed table from a retyped one).
+    """
+    if not isinstance(tables, list):
+        return ["schematic.pin_functions must be a list of per-package tables"]
+    errors: list[str] = []
+    packages: set[str] = set()
+    for index, table in enumerate(tables):
+        where = f"schematic.pin_functions[{index}]"
+        if not isinstance(table, dict):
+            errors.append(f"{where} must be a mapping")
+            continue
+        package = table.get("package")
+        if not package:
+            errors.append(f"{where}.package is required")
+        elif package in packages:
+            errors.append(f"{where}: package {package!r} has more than one table")
+        else:
+            packages.add(package)
+            where = f"schematic.pin_functions[{package}]"
+        if not table.get("source"):
+            errors.append(f"{where}.source is required (document, table, pages)")
+        if table.get("method") not in PIN_FUNCTION_METHODS:
+            errors.append(f"{where}.method must be one of "
+                          f"{', '.join(PIN_FUNCTION_METHODS)}")
+        selectors = table.get("selectors")
+        if selectors is not None and not isinstance(selectors, list):
+            errors.append(f"{where}.selectors must be a list")
+            selectors = None
+        pins = table.get("pins")
+        if not isinstance(pins, list) or not pins:
+            errors.append(f"{where}.pins must be a non-empty list")
+            continue
+        seen_pins: set[str] = set()
+        seen_gpios: set[int] = set()
+        for row in pins:
+            if not isinstance(row, dict):
+                errors.append(f"{where}: every pin row must be a mapping")
+                continue
+            pin = row.get("pin")
+            if pin is None or pin == "":
+                errors.append(f"{where}: a row has no pin number ({row.get('name')!r})")
+            elif str(pin) in seen_pins:
+                errors.append(f"{where}: pin {pin} is listed more than once")
+            else:
+                seen_pins.add(str(pin))
+            if not row.get("name"):
+                errors.append(f"{where}: pin {pin} has no name")
+            gpio = row.get("gpio")
+            if gpio is not None:
+                if not isinstance(gpio, int) or isinstance(gpio, bool):
+                    errors.append(f"{where}: pin {pin} gpio must be an integer")
+                elif gpio in seen_gpios:
+                    errors.append(f"{where}: GPIO{gpio} is listed more than once")
+                else:
+                    seen_gpios.add(gpio)
+            functions = row.get("functions")
+            if functions is None:
+                continue
+            if not isinstance(functions, dict):
+                errors.append(f"{where}: pin {pin} functions must be a mapping "
+                              f"of selector to function")
+                continue
+            if selectors is not None:
+                unknown = [key for key in functions if key not in selectors]
+                if unknown:
+                    errors.append(f"{where}: pin {pin} uses selectors not in "
+                                  f"`selectors`: {', '.join(map(str, unknown))}")
+    return errors
+
+
 def validate_profile(profile: dict[str, Any]) -> ValidationResult:
     errors: list[str] = []
     warnings: list[str] = []
@@ -162,6 +242,8 @@ def validate_profile(profile: dict[str, Any]) -> ValidationResult:
         for supply in schematic.get("supply") or []:
             if isinstance(supply, dict) and supply.get("unit", "V") != "V":
                 errors.append("schematic.supply.unit must be 'V'")
+        if schematic.get("pin_functions") is not None:
+            errors.extend(check_pin_functions(schematic["pin_functions"]))
 
     completeness = component.get("profile_completeness")
     if completeness is not None and not isinstance(completeness, list):

@@ -8,6 +8,78 @@ the actionable list.
 
 ---
 
+## 0. Pin functions (2026-11-24, RP2350 DS-4)
+
+Brief: `C:\Projects\AI_Design\part_info\BRIEF-rp2354b-pin-functions.md`.
+
+**Decisions (owner, 2026-11-24)**
+
+- Working copy is `C:\Projects\AI_Design\part_info\pcb_tool_pdf_extract`;
+  `pdf_input` and `pdf_step1` were copied beside it (robocopy, so the
+  `Zone.Identifier` provenance streams came too). The `C:\Projects\opensource`
+  clone is untouched and can be deleted.
+- One shared profile directory, `part_info\pcb_tool_pdf_output`, read by every
+  board (as `C:\Projects\KiCad\parts` is for footprints).
+- One profile per datasheet: RP2350 with the other parts as variants, and one
+  `pin_functions` table per package (QFN-60, QFN-80).
+
+**Done**
+
+- `schematic.pin_functions` (optional for `mcu`): schema fragment,
+  `part_types.py`, `validate_profile.check_pin_functions` (unique pins and
+  GPIOs, source and method required, selectors declared).
+- `pin-functions <spec>` parses the tables without a model
+  (`pin_tables.py`, spec `pin_specs/RP2350.yaml`); `profile` re-merges the
+  result on every run and `.meta.json` records it under `sections` - the
+  first per-section provenance (§3.3).
+- `render-md <profile>`.
+- Profile `RP2350A.yaml` (+ `.md`) from DS-4: `profile --passes auto
+  --category mcu`, schematic and software passes on claude-opus-5-5,
+  registers skipped; validates with every expected mcu section filled.
+  The model named it after the first part in the datasheet (RP2350A, QFN-60)
+  and wrote `variants` as prose, which part-number lookups ignore; the merge
+  now adds each table's `parts` to `component.aliases`, so
+  `ProfileLibrary.match` finds it exactly for RP2350A/B and RP2354A/B. Its
+  model-extracted `schematic.pinout` is QFN-60 only; use `pin_functions` for
+  QFN-80 pin numbers.
+- Pin-function sidecars live in `pcb_tool_pdf_output/pin_functions/`, out of
+  the `*.yaml` glob profile readers use.
+- Verified (`part_info\checks\verify_rp2350_pin_functions.py`): both printed
+  copies of each function grid agree cell for cell; the pinout figures agree
+  with the pin lists; every pin name matches KiCad's RP2350A/B symbols; the
+  PWM-slice rule holds for all 48 GPIOs; servo_driver's whole pin map is
+  correct per DS-4. Spot check of 10 rows against the rendered PDF (seed
+  20261124: GPIO 0, 2, 8, 10, 11, 29, 31, 38, 43, 46): no mismatch.
+
+**Learned**
+
+- The markdown tables cannot be trusted for wide grids that continue across
+  pages: a column empty in every row of a continuation page is dropped and
+  the rest shift left (RP2350 Table 3 and Table 677 both lose F0), and rows
+  can merge (`23<br>24`). Geometry (header x-edges, drawn row rules) parses
+  them exactly. The same failure will hit any vendor's pin tables.
+- DS-4 Table 1679 lists QFN-60 pin 54 under both IOVDD and QSPI_IOVDD and
+  omits pin 1. The spec corrects it with the figures as evidence. Worth
+  reporting to Raspberry Pi.
+- KiCad's RP2350A/B symbols have **zero** alternate functions, not "almost
+  none".
+- `schematic.boot_config` was expected for `mcu` but `boot configuration`
+  chunks were never selected, so the pass could not fill it. Added to the mcu
+  type's schematic sections.
+- `content_sha256` crashed on any profile containing an unquoted YAML date,
+  after the model passes had run, losing them. Fixed, and every pass's raw
+  response is now saved to `pcb_tool_pdf_output/.raw/` before parsing.
+
+**Next**
+
+- kicad_builder adapter (brief step 8): `pinmap.pin_functions()` falls back to
+  the profile when a symbol has no alternates.
+- Clock/crystal material has no heading rule and sits in `general` (§4.1),
+  so `schematic.clock_sources` depends on the identity preamble and pin
+  description pages.
+- A second MCU through `pin-functions` will show which parts of the spec are
+  RP2350-specific (the figure parser assumes a QFN with four equal sides).
+
 ## 1. Do first
 
 ### 1.1 Regenerate every profile

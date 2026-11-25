@@ -115,11 +115,16 @@ PART_TYPES: tuple[PartType, ...] = (
                   "schematic.required_external", "schematic.design_checks",
                   "schematic.clock_sources", "schematic.boot_config"),
         optional=("schematic.current", "schematic.thermal",
+                  "schematic.pin_functions",
                   "software.interface", "software.driver_notes",
                   "software.registers"),
         fragments=("_software", "mcu"),
+        # `boot configuration` because `schematic.boot_config` is expected: a
+        # pass that can never see the section cannot fill it (RP2350 DS-4 lost
+        # all 20K characters of it to the budget before this was added).
         extra_schematic=frozenset({"power supply recommendations",
-                                   "application information"}),
+                                   "application information",
+                                   "boot configuration"}),
     ),
     PartType(
         name="memory",
