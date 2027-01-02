@@ -72,8 +72,11 @@ Brief: `C:\Projects\AI_Design\part_info\BRIEF-rp2354b-pin-functions.md`.
 
 **Next**
 
-- kicad_builder adapter (brief step 8): `pinmap.pin_functions()` falls back to
-  the profile when a symbol has no alternates.
+- kicad_builder adapter (brief step 8): done 2026-11-25 on kicad_builder
+  branch `profile-pin-functions` (servo_driver branch `pinmap-profile`).
+  `pinmap` falls back to the profile named in the board's mcu.py, found
+  through the KiCad path variable `PART_PROFILES_DIR`. rc_usb is the next
+  RP2354B board to move onto it.
 - Clock/crystal material has no heading rule and sits in `general` (§4.1),
   so `schematic.clock_sources` depends on the identity preamble and pin
   description pages.
